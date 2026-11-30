@@ -4,21 +4,61 @@ local Workspace = game:GetService("Workspace")
 local GuiService = game:GetService("GuiService")
 local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local StarterGui = game:GetService("StarterGui")
 
 local player = Players.LocalPlayer
 
 local State = {
-    AutoRun = true,
+    AutoRun = false, 
     AutoWashEnabled = true,
-    WashEveryAtms = 1, -- من 1 إلى 10000
+    WashEveryAtms = 1,
     WaitAtShopSeconds = 2.5,
     WashStaySeconds = 4,
     MaxWashWaitSeconds = 18,
     TamperCooldownSeconds = 45,
     ScanCacheSeconds = 5,
     DifficultyChoice = "خبير",
-    DebugPrint = true,
+    DebugPrint = false,
 }
+
+local function rWait(min, max)
+    task.wait(math.random(min * 100, max * 100) / 100)
+end
+
+local function safeTeleport(part, offset)
+    if not part then return end
+    local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if root then
+        local randomOffset = Vector3.new(math.random(-10, 10) / 10, math.random(5, 15) / 10, math.random(-10, 10) / 10)
+        root.CFrame = part.CFrame + (offset or Vector3.new(0, 3, 2)) + randomOffset
+    end
+end
+
+-- [جديد]: دالة إخفاء الاسم فوق الرأس
+local function toggleNameTag(hide)
+    local char = player.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+
+    if humanoid then
+        humanoid.DisplayDistanceType = hide and Enum.HumanoidDisplayDistanceType.None or Enum.HumanoidDisplayDistanceType.Viewer
+    end
+
+    if head then
+        for _, child in ipairs(head:GetChildren()) do
+            if child:IsA("BillboardGui") then
+                child.Enabled = not hide
+            end
+        end
+    end
+end
+
+-- إعادة تطبيق إخفاء الاسم عند إعادة التوليد (Respawn)
+player.CharacterAdded:Connect(function()
+    task.wait(1)
+    if userHidden then toggleNameTag(true) end
+end)
 
 local Keywords = {
     shop = {"shop", "buy", "store", "dealer", "blackmarket", "vendor", "شراء", "متجر", "تاجر", "بايع", "بائع"},
@@ -51,6 +91,7 @@ local nextAtmIndex = 1
 local lastScanClock = 0
 local cachedScanData = {shopParts = {}, atmParts = {}, washParts = {}, remotes = {}}
 local lastScanSummary = ""
+local userHidden = false
 
 local function log(msg)
     if State.DebugPrint then print("[y3z] " .. tostring(msg)) end
@@ -130,32 +171,24 @@ local function getTextGuiElements()
     return items
 end
 
--- قراءة مجموع عداد الفلوس / المحفظة / الرصيد لمراقبة إضافة الأموال بعد الغسيل
 local function getCurrentMoneyBalance(textItems)
     local total = 0
-
     local leaderstats = player:FindFirstChild("leaderstats")
     if leaderstats then
         for _, stat in ipairs(leaderstats:GetChildren()) do
             if stat:IsA("ValueBase") and containsAny(stat.Name, MoneyStatKeywords) then
                 local val = tonumber(stat.Value)
-                if val and val >= 0 then
-                    total += val
-                end
+                if val and val >= 0 then total += val end
             end
         end
     end
-
     for _, desc in ipairs(textItems or getTextGuiElements()) do
         local txt = tostring(desc.Text or "")
         if not containsAny(txt, DirtyMoneyKeywords) and (containsAny(txt, MoneyStatKeywords) or string.find(txt, "ريال", 1, true)) then
             local num = parseNumberFromText(txt)
-            if num and num > 0 and num < 1e12 then
-                total += num
-            end
+            if num and num > 0 and num < 1e12 then total += num end
         end
     end
-
     return total
 end
 
@@ -174,42 +207,28 @@ local function getAtmCodeGroups(textItems)
     for _, desc in ipairs(textItems or getTextGuiElements()) do
         local raw = tostring(desc.Text or "")
         local code = string.upper(string.gsub(raw, "[^%w]", ""))
-
         if not isIgnoredCode(code) then
             local pos = desc.AbsolutePosition
             local size = desc.AbsoluteSize
             local cx = pos.X + size.X / 2
             local cy = pos.Y + size.Y / 2
             if size.X > 8 and size.Y > 6 and isSafeScreenPoint(cx, cy) then
-                table.insert(allCodes, {
-                    code = code,
-                    x = cx,
-                    y = cy,
-                    obj = desc,
-                })
+                table.insert(allCodes, {code = code, x = cx, y = cy, obj = desc})
             end
         end
     end
-
     local bottomCodes = {}
     local fallingCodes = {}
-
     if #allCodes > 0 then
         table.sort(allCodes, function(a, b) return a.y > b.y end)
         local baseY = allCodes[1].y
-
         for _, item in ipairs(allCodes) do
-            if math.abs(item.y - baseY) <= 25 then
-                table.insert(bottomCodes, item)
-            else
-                table.insert(fallingCodes, item)
-            end
+            if math.abs(item.y - baseY) <= 25 then table.insert(bottomCodes, item)
+            else table.insert(fallingCodes, item) end
         end
     end
-
     table.sort(bottomCodes, function(a, b) return a.x < b.x end)
     table.sort(fallingCodes, function(a, b) return a.y < b.y end)
-
     return bottomCodes, fallingCodes
 end
 
@@ -217,60 +236,31 @@ local function hasKeywordInItems(textItems, keywords)
     for _, desc in ipairs(textItems or getTextGuiElements()) do
         local txt = string.lower(tostring(desc.Text or ""))
         for _, kw in ipairs(keywords) do
-            if string.find(txt, string.lower(kw), 1, true) then
-                return true
-            end
+            if string.find(txt, string.lower(kw), 1, true) then return true end
         end
     end
     return false
 end
 
-local function isDifficultyMenuOpen(textItems)
-    return hasKeywordInItems(textItems, DifficultyMarkers)
-end
-
+local function isDifficultyMenuOpen(textItems) return hasKeywordInItems(textItems, DifficultyMarkers) end
 local function isAtmHackUiOpen(textItems)
     local items = textItems or getTextGuiElements()
     if isDifficultyMenuOpen(items) then return true end
     local bottomCodes, fallingCodes = getAtmCodeGroups(items)
     return (#bottomCodes > 0) and (#fallingCodes > 0)
 end
-
-local function isAtmRobbedGui(textItems)
-    return hasKeywordInItems(textItems, RobbedKeywords)
-end
-
-local function isAtmTamperedGui(textItems)
-    return hasKeywordInItems(textItems, TamperedKeywords)
-end
-
-local function hasNoDirtyMoneyWarning(textItems)
-    return hasKeywordInItems(textItems, NoDirtyMoneyKeywords)
-end
-
+local function isAtmRobbedGui(textItems) return hasKeywordInItems(textItems, RobbedKeywords) end
+local function isAtmTamperedGui(textItems) return hasKeywordInItems(textItems, TamperedKeywords) end
+local function hasNoDirtyMoneyWarning(textItems) return hasKeywordInItems(textItems, NoDirtyMoneyKeywords) end
 local function hasDirtyMoneyGui(textItems)
     local items = textItems or getTextGuiElements()
-    if hasNoDirtyMoneyWarning(items) then
-        return false
-    end
+    if hasNoDirtyMoneyWarning(items) then return false end
     return hasKeywordInItems(items, DirtyMoneyKeywords)
 end
-
-local function hasWashSuccessGui(textItems)
-    return hasKeywordInItems(textItems, WashedSuccessKeywords)
-end
-
-local function hasAlreadyToolWarning(textItems)
-    return hasKeywordInItems(textItems, AlreadyHasToolKeywords)
-end
-
-local function hasToolBoughtGui(textItems)
-    return hasKeywordInItems(textItems, ToolBoughtKeywords)
-end
-
-local function hasNeedToolWarning(textItems)
-    return hasKeywordInItems(textItems, NeedToolKeywords)
-end
+local function hasWashSuccessGui(textItems) return hasKeywordInItems(textItems, WashedSuccessKeywords) end
+local function hasAlreadyToolWarning(textItems) return hasKeywordInItems(textItems, AlreadyHasToolKeywords) end
+local function hasToolBoughtGui(textItems) return hasKeywordInItems(textItems, ToolBoughtKeywords) end
+local function hasNeedToolWarning(textItems) return hasKeywordInItems(textItems, NeedToolKeywords) end
 
 local function hasRobberyTool()
     local containers = {player:FindFirstChild("Backpack"), player.Character}
@@ -287,128 +277,78 @@ local function hasRobberyTool()
 end
 
 local function isToolReadyForAtms(textItems)
-    if hasNeedToolWarning(textItems) then
-        toolReadyFlag = false
-        return false
-    end
-    if hasRobberyTool() ~= nil or hasToolBoughtGui(textItems) or hasAlreadyToolWarning(textItems) then
-        toolReadyFlag = true
-        return true
-    end
+    if hasNeedToolWarning(textItems) then toolReadyFlag = false return false end
+    if hasRobberyTool() ~= nil or hasToolBoughtGui(textItems) or hasAlreadyToolWarning(textItems) then toolReadyFlag = true return true end
     return toolReadyFlag
 end
 
 local function isRecentlyTampered(atmPart)
     local exp = tamperedAtms[atmPart]
     if not exp then return false end
-    if tick() >= exp then
-        tamperedAtms[atmPart] = nil
-        return false
-    end
+    if tick() >= exp then tamperedAtms[atmPart] = nil return false end
     return true
 end
-
-local function markAtmTampered(atmPart)
-    if atmPart then
-        tamperedAtms[atmPart] = tick() + State.TamperCooldownSeconds
-    end
-end
-
-local function clearTamperedList()
-    table.clear(tamperedAtms)
-end
+local function markAtmTampered(atmPart) if atmPart then tamperedAtms[atmPart] = tick() + State.TamperCooldownSeconds end end
+local function clearTamperedList() table.clear(tamperedAtms) end
 
 local function setAtmFreeze(freeze)
     local root, hum = getRoot()
     if freeze then
         wasFrozenAtAtm = true
-        if hum then
-            hum.WalkSpeed = 0
-            hum.JumpPower = 0
-        end
-        if root then
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.AssemblyAngularVelocity = Vector3.zero
-            root.Anchored = true
-        end
+        if hum then hum.WalkSpeed = 0 hum.JumpPower = 0 end
+        if root then root.AssemblyLinearVelocity = Vector3.zero root.AssemblyAngularVelocity = Vector3.zero root.Anchored = true end
     elseif wasFrozenAtAtm then
         wasFrozenAtAtm = false
-        if root then
-            root.Anchored = false
-            root.AssemblyLinearVelocity = Vector3.zero
-        end
-        if hum then
-            hum.WalkSpeed = 16
-            hum.JumpPower = 50
-        end
+        if root then root.Anchored = false root.AssemblyLinearVelocity = Vector3.zero end
+        if hum then hum.WalkSpeed = 16 hum.JumpPower = 50 end
     end
 end
 
 local function triggerButtonSafe(guiObj)
     if not guiObj or not isVisibleInHierarchy(guiObj) then return false end
-
     local btn = guiObj
     local curr = guiObj
     while curr do
-        if curr:IsA("GuiButton") then
-            btn = curr
-            break
-        end
+        if curr:IsA("GuiButton") then btn = curr break end
         curr = curr.Parent
     end
-
     if not isVisibleInHierarchy(btn) then return false end
-
     local firedSignal = false
     if btn:IsA("GuiButton") then
         if typeof(getconnections) == "function" then
             pcall(function()
                 for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
-                    if conn.Function then
-                        conn:Function()
-                        firedSignal = true
-                    end
+                    if conn.Function then conn:Function() firedSignal = true end
                 end
                 for _, conn in ipairs(getconnections(btn.Activated)) do
-                    if conn.Function then
-                        conn:Function()
-                        firedSignal = true
-                    end
+                    if conn.Function then conn:Function() firedSignal = true end
                 end
             end)
         end
         if typeof(firesignal) == "function" then
-            pcall(function()
-                firesignal(btn.MouseButton1Click)
-                firesignal(btn.Activated)
-                firedSignal = true
-            end)
+            pcall(function() firesignal(btn.MouseButton1Click) firesignal(btn.Activated) firedSignal = true end)
         end
     end
-
     local pos = btn.AbsolutePosition
     local size = btn.AbsoluteSize
     local cx = pos.X + size.X / 2
     local cy = pos.Y + size.Y / 2
-
     if not firedSignal and size.X > 6 and size.Y > 6 and isSafeScreenPoint(cx, cy) then
         task.spawn(function()
             local clickY = cy + GuiService:GetGuiInset().Y
             pcall(function()
                 VirtualInputManager:SendMouseButtonEvent(cx, clickY, 0, true, game, 1)
-                task.wait(0.02)
+                rWait(0.02, 0.05)
                 VirtualInputManager:SendMouseButtonEvent(cx, clickY, 0, false, game, 1)
             end)
         end)
     end
-
     return true
 end
 
 local function clickDifficultySingleShot(textItems)
     if clickedExpertOnce then return false end
     local targetClean = string.gsub(string.lower(State.DifficultyChoice), "%s+", "")
-
     for _, desc in ipairs(textItems or getTextGuiElements()) do
         local cleanText = string.gsub(string.lower(tostring(desc.Text or "")), "%s+", "")
         if cleanText == targetClean or string.find(cleanText, targetClean, 1, true) then
@@ -424,79 +364,43 @@ end
 local function autoMatchAtmClassic(textItems)
     local bottomCodes, fallingCodes = getAtmCodeGroups(textItems)
     if #bottomCodes == 0 or #fallingCodes == 0 then return false end
-
     local bottomLookup = {}
-    for _, b in ipairs(bottomCodes) do
-        if not bottomLookup[b.code] then
-            bottomLookup[b.code] = b
-        end
-    end
-
+    for _, b in ipairs(bottomCodes) do if not bottomLookup[b.code] then bottomLookup[b.code] = b end end
     local clickedAny = false
     local now = tick()
-
     for _, f in ipairs(fallingCodes) do
         if bottomLookup[f.code] and isVisibleInHierarchy(f.obj) and isSafeScreenPoint(f.x, f.y) then
             local lastTime = lastClickedTimes[f.obj] or 0
             if (now - lastTime) > 0.1 then
                 lastClickedTimes[f.obj] = now
-                log("تطابق 100% -> نضغط الكود النازل [" .. f.code .. "]")
                 triggerButtonSafe(f.obj)
                 clickedAny = true
             end
         end
     end
-
     return clickedAny
 end
 
 local function cleanUpClickedObjects()
     local pg = player:FindFirstChild("PlayerGui")
-    if not pg then
-        table.clear(lastClickedTimes)
-        return
-    end
+    if not pg then table.clear(lastClickedTimes) return end
     for obj, _ in pairs(lastClickedTimes) do
-        if not obj or not obj.Parent or not isVisibleInHierarchy(obj) then
-            lastClickedTimes[obj] = nil
-        end
+        if not obj or not obj.Parent or not isVisibleInHierarchy(obj) then lastClickedTimes[obj] = nil end
     end
 end
 
 local function handleAtmHackTick()
-    if not State.AutoRun then
-        setAtmFreeze(false)
-        return
-    end
-
+    if not State.AutoRun then setAtmFreeze(false) return end
     local textItems = getTextGuiElements()
-    if hasNeedToolWarning(textItems) then
-        toolReadyFlag = false
-    elseif hasToolBoughtGui(textItems) or hasAlreadyToolWarning(textItems) then
-        toolReadyFlag = true
-    end
-
+    if hasNeedToolWarning(textItems) then toolReadyFlag = false
+    elseif hasToolBoughtGui(textItems) or hasAlreadyToolWarning(textItems) then toolReadyFlag = true end
     local hackUiNow = isAtmHackUiOpen(textItems)
-    if hackUiNow then
-        setAtmFreeze(true)
-    else
-        setAtmFreeze(false)
-    end
-
+    if hackUiNow then setAtmFreeze(true) else setAtmFreeze(false) end
     local openNow = isDifficultyMenuOpen(textItems)
-    if openNow and not lastDiffOpen then
-        clickedExpertOnce = false
-        table.clear(lastClickedTimes)
-    elseif not openNow and lastDiffOpen then
-        clickedExpertOnce = false
-        table.clear(lastClickedTimes)
-    end
+    if openNow and not lastDiffOpen then clickedExpertOnce = false table.clear(lastClickedTimes)
+    elseif not openNow and lastDiffOpen then clickedExpertOnce = false table.clear(lastClickedTimes) end
     lastDiffOpen = openNow
-
-    if openNow and not clickedExpertOnce then
-        clickDifficultySingleShot(textItems)
-    end
-
+    if openNow and not clickedExpertOnce then clickDifficultySingleShot(textItems) end
     autoMatchAtmClassic(textItems)
     cleanUpClickedObjects()
 end
@@ -515,16 +419,13 @@ end
 
 local function tpNearPart(part, offset)
     if not State.AutoRun or not part or not part:IsA("BasePart") or not part.Parent then return false end
-    if isAtmHackUiOpen() then
-        setAtmFreeze(true)
-        return false
-    end
+    if isAtmHackUiOpen() then setAtmFreeze(true) return false end
     setAtmFreeze(false)
     local root, hum = getRoot()
     if root then root.Anchored = false end
     if hum then hum.WalkSpeed = 16 end
-    root.CFrame = part.CFrame + (offset or Vector3.new(0, 3, 2))
-    task.wait(0.35)
+    safeTeleport(part, offset)
+    rWait(0.3, 0.45)
     handleAtmHackTick()
     return true
 end
@@ -533,20 +434,15 @@ local function triggerPromptOrClick(inst)
     if not inst or not inst.Parent then return false end
     if inst:IsA("ProximityPrompt") then
         local keyCode = inst.KeyboardKeyCode or Enum.KeyCode.E
-        if typeof(fireproximityprompt) == "function" then
-            pcall(function() fireproximityprompt(inst) end)
-        end
+        if typeof(fireproximityprompt) == "function" then pcall(function() fireproximityprompt(inst) end) end
         pcall(function()
             VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
-            task.wait(0.06)
+            rWait(0.05, 0.08)
             VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
         end)
         return true
     elseif inst:IsA("ClickDetector") then
-        if typeof(fireclickdetector) == "function" then
-            pcall(function() fireclickdetector(inst) end)
-            return true
-        end
+        if typeof(fireclickdetector) == "function" then pcall(function() fireclickdetector(inst) end) return true end
     end
     return false
 end
@@ -554,13 +450,11 @@ end
 local function interactNear(part)
     if not State.AutoRun or not part or not part.Parent then return false end
     local triggered = false
-
     for _, d in ipairs(part:GetDescendants()) do
         if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
             if triggerPromptOrClick(d) then triggered = true end
         end
     end
-
     if part.Parent then
         for _, d in ipairs(part.Parent:GetDescendants()) do
             if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
@@ -568,95 +462,56 @@ local function interactNear(part)
             end
         end
     end
-
     return triggered
 end
 
 local function addUniquePart(list, seen, part)
-    if part and part:IsA("BasePart") and not seen[part] then
-        seen[part] = true
-        table.insert(list, part)
-    end
+    if part and part:IsA("BasePart") and not seen[part] then seen[part] = true table.insert(list, part) end
 end
 
 local function scanWorldTargets(force)
     local now = tick()
-    if not force and (now - lastScanClock) < State.ScanCacheSeconds and #cachedScanData.atmParts > 0 then
-        return cachedScanData
-    end
+    if not force and (now - lastScanClock) < State.ScanCacheSeconds and #cachedScanData.atmParts > 0 then return cachedScanData end
     lastScanClock = now
-
     local found = {shopParts = {}, atmParts = {}, washParts = {}, remotes = {}}
     local seenShop, seenAtm, seenWash = {}, {}, {}
     local washPromptParts = {}
-
     for _, obj in ipairs(Workspace:GetDescendants()) do
         local info = obj.Name
         local full = obj:GetFullName()
         local hasPrompt = obj:IsA("ProximityPrompt") or obj:IsA("ClickDetector")
-
-        if obj:IsA("ProximityPrompt") then
-            info = info .. " " .. tostring(obj.ActionText) .. " " .. tostring(obj.ObjectText)
+        if obj:IsA("ProximityPrompt") then info = info .. " " .. tostring(obj.ActionText) .. " " .. tostring(obj.ObjectText)
         elseif obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
             for _, lbl in ipairs(obj:GetDescendants()) do
-                if lbl:IsA("TextLabel") or lbl:IsA("TextButton") then
-                    info = info .. " " .. tostring(lbl.Text)
-                end
+                if lbl:IsA("TextLabel") or lbl:IsA("TextButton") then info = info .. " " .. tostring(lbl.Text) end
             end
         end
-
         local part = getPartFromInstance(obj)
         if part then
-            if containsAny(info, Keywords.shop) or containsAny(full, Keywords.shop) then
-                addUniquePart(found.shopParts, seenShop, part)
-            end
+            if containsAny(info, Keywords.shop) or containsAny(full, Keywords.shop) then addUniquePart(found.shopParts, seenShop, part) end
             if containsAny(info, Keywords.wash) or containsAny(full, Keywords.wash) then
-                if hasPrompt or string.find(string.lower(info), "غسل", 1, true) or string.find(string.lower(info), "wash", 1, true) then
-                    table.insert(washPromptParts, part)
-                end
+                if hasPrompt or string.find(string.lower(info), "غسل", 1, true) or string.find(string.lower(info), "wash", 1, true) then table.insert(washPromptParts, part) end
                 addUniquePart(found.washParts, seenWash, part)
-            elseif containsAny(info, Keywords.atm) or containsAny(full, Keywords.atm) then
-                addUniquePart(found.atmParts, seenAtm, part)
-            end
+            elseif containsAny(info, Keywords.atm) or containsAny(full, Keywords.atm) then addUniquePart(found.atmParts, seenAtm, part) end
         end
     end
-
     if #washPromptParts > 0 then
         local ordered = {}
         local used = {}
-        for _, p in ipairs(washPromptParts) do
-            if not used[p] then
-                used[p] = true
-                table.insert(ordered, p)
-            end
-        end
-        for _, p in ipairs(found.washParts) do
-            if not used[p] then
-                used[p] = true
-                table.insert(ordered, p)
-            end
-        end
+        for _, p in ipairs(washPromptParts) do if not used[p] then used[p] = true table.insert(ordered, p) end end
+        for _, p in ipairs(found.washParts) do if not used[p] then used[p] = true table.insert(ordered, p) end end
         found.washParts = ordered
     end
-
     for _, container in ipairs({ReplicatedStorage, Workspace}) do
         for _, rem in ipairs(container:GetDescendants()) do
             if rem:IsA("RemoteEvent") or rem:IsA("RemoteFunction") then
                 local full = rem:GetFullName()
-                if containsAny(full, Keywords.tool) or containsAny(full, Keywords.atm) or containsAny(full, Keywords.wash) or containsAny(full, Keywords.shop) then
-                    table.insert(found.remotes, rem)
-                end
+                if containsAny(full, Keywords.tool) or containsAny(full, Keywords.atm) or containsAny(full, Keywords.wash) or containsAny(full, Keywords.shop) then table.insert(found.remotes, rem) end
             end
         end
     end
-
-    local summary = string.format("الشراء=%d | الصرافات=%d | غسيل الأموال=%d",
-        #found.shopParts, #found.atmParts, #found.washParts)
-    if summary ~= lastScanSummary then
-        lastScanSummary = summary
-        log("نتائج البحث في الماب -> " .. summary)
-    end
-
+    local summary = string.format("الشراء=%d | الصرافات=%d | غسيل الأموال=%d", #found.shopParts, #found.atmParts, #found.washParts)
+    if summary ~= lastScanSummary then lastScanSummary = summary log("نتائج البحث في الماب -> " .. summary) end
     cachedScanData = found
     return found
 end
@@ -664,10 +519,7 @@ end
 local function equipRobberyTool()
     local tool = hasRobberyTool()
     local _, hum = getRoot()
-    if tool and hum and tool.Parent == player:FindFirstChild("Backpack") then
-        hum:EquipTool(tool)
-        task.wait(0.25)
-    end
+    if tool and hum and tool.Parent == player:FindFirstChild("Backpack") then hum:EquipTool(tool) rWait(0.2, 0.3) end
     return tool
 end
 
@@ -727,6 +579,29 @@ local function createY3zGui()
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = header
 
+    local hideUserBtn = Instance.new("TextButton")
+    hideUserBtn.Size = UDim2.new(0, 80, 0, 20)
+    hideUserBtn.Position = UDim2.new(1, -110, 0, 6)
+    hideUserBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
+    hideUserBtn.Text = "إخفاء اليوزر"
+    hideUserBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    hideUserBtn.Font = Enum.Font.GothamBold
+    hideUserBtn.TextSize = 10
+    hideUserBtn.Parent = header
+    local huCorner = Instance.new("UICorner")
+    huCorner.CornerRadius = UDim.new(0, 5)
+    huCorner.Parent = hideUserBtn
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 24, 0, 20)
+    closeBtn.Position = UDim2.new(1, -26, 0, 6)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 12
+    closeBtn.Parent = header
+
     local toggleBtn = Instance.new("TextButton")
     toggleBtn.Size = UDim2.new(1, -16, 0, 34)
     toggleBtn.Position = UDim2.new(0, 8, 0, 40)
@@ -735,7 +610,6 @@ local function createY3zGui()
     toggleBtn.TextSize = 13
     toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     toggleBtn.Parent = main
-
     local tCorner = Instance.new("UICorner")
     tCorner.CornerRadius = UDim.new(0, 7)
     tCorner.Parent = toggleBtn
@@ -748,7 +622,6 @@ local function createY3zGui()
     washBtn.TextSize = 12
     washBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
     washBtn.Parent = main
-
     local wCorner = Instance.new("UICorner")
     wCorner.CornerRadius = UDim.new(0, 7)
     wCorner.Parent = washBtn
@@ -762,7 +635,6 @@ local function createY3zGui()
     settingsBtn.TextSize = 11
     settingsBtn.TextColor3 = Color3.fromRGB(235, 240, 255)
     settingsBtn.Parent = main
-
     local sCorner = Instance.new("UICorner")
     sCorner.CornerRadius = UDim.new(0, 7)
     sCorner.Parent = settingsBtn
@@ -774,7 +646,6 @@ local function createY3zGui()
     settingsPanel.BorderSizePixel = 0
     settingsPanel.Visible = false
     settingsPanel.Parent = main
-
     local spCorner = Instance.new("UICorner")
     spCorner.CornerRadius = UDim.new(0, 10)
     spCorner.Parent = settingsPanel
@@ -800,7 +671,6 @@ local function createY3zGui()
     countBox.TextSize = 12
     countBox.ClearTextOnFocus = false
     countBox.Parent = settingsPanel
-
     local cbCorner = Instance.new("UICorner")
     cbCorner.CornerRadius = UDim.new(0, 7)
     cbCorner.Parent = countBox
@@ -814,7 +684,6 @@ local function createY3zGui()
     saveBtn.Font = Enum.Font.GothamBold
     saveBtn.TextSize = 12
     saveBtn.Parent = settingsPanel
-
     local svCorner = Instance.new("UICorner")
     svCorner.CornerRadius = UDim.new(0, 7)
     svCorner.Parent = saveBtn
@@ -845,6 +714,25 @@ local function createY3zGui()
     refreshToggle()
     refreshWashButtons()
 
+    hideUserBtn.MouseButton1Click:Connect(function()
+        userHidden = not userHidden
+        pcall(function()
+            StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, not userHidden)
+            -- استدعاء دالة إخفاء الاسم
+            toggleNameTag(userHidden)
+            
+            if userHidden then
+                player.DisplayName = "Player"
+                hideUserBtn.Text = "إظهار اليوزر"
+                hideUserBtn.BackgroundColor3 = Color3.fromRGB(32, 130, 72)
+            else
+                player.DisplayName = player.Name
+                hideUserBtn.Text = "إخفاء اليوزر"
+                hideUserBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
+            end
+        end)
+    end)
+
     toggleBtn.MouseButton1Click:Connect(function()
         State.AutoRun = not State.AutoRun
         refreshToggle()
@@ -852,13 +740,8 @@ local function createY3zGui()
 
     washBtn.MouseButton1Click:Connect(function()
         State.AutoWashEnabled = not State.AutoWashEnabled
-        if State.AutoWashEnabled then
-            forceWashNow = true
-            State.AutoRun = true
-            refreshToggle()
-        else
-            forceWashNow = false
-        end
+        if State.AutoWashEnabled then forceWashNow = true State.AutoRun = true refreshToggle()
+        else forceWashNow = false end
         refreshWashButtons()
     end)
 
@@ -880,16 +763,6 @@ local function createY3zGui()
         refreshWashButtons()
     end)
 
-    local closeBtn = Instance.new("TextButton")
-    closeBtn.Size = UDim2.new(0, 24, 0, 20)
-    closeBtn.Position = UDim2.new(1, -26, 0, 6)
-    closeBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
-    closeBtn.Text = "X"
-    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    closeBtn.Font = Enum.Font.GothamBold
-    closeBtn.TextSize = 12
-    closeBtn.Parent = header
-
     closeBtn.MouseButton1Click:Connect(function()
         State.AutoRun = false
         setAtmFreeze(false)
@@ -901,95 +774,64 @@ createY3zGui()
 
 task.spawn(function()
     while true do
-        if State.AutoRun then
-            pcall(handleAtmHackTick)
-        end
-        task.wait(0.08)
+        if State.AutoRun then pcall(handleAtmHackTick) end
+        rWait(0.08, 0.15)
     end
 end)
 
 local function doBuyStep(scanData)
     if not State.AutoRun or isAtmHackUiOpen() then return false end
     local textItems = getTextGuiElements()
-    if isToolReadyForAtms(textItems) then
-        log("أداة الاختراق جاهزة -> الانتقال مباشرة للصرافات.")
-        return true
-    end
-
+    if isToolReadyForAtms(textItems) then log("أداة الاختراق جاهزة -> الانتقال مباشرة للصرافات.") return true end
     local shopPart = scanData.shopParts[1]
     if shopPart and shopPart.Parent then
         log("الذهاب للشراء...")
         tpNearPart(shopPart, Vector3.new(0, 3, 2))
-        task.wait(State.WaitAtShopSeconds)
+        rWait(State.WaitAtShopSeconds, State.WaitAtShopSeconds + 0.5)
         interactNear(shopPart)
     else
-        task.wait(1)
+        rWait(0.8, 1.2)
     end
-
     fireMatchingRemotes(scanData.remotes, Keywords.shop)
     fireMatchingRemotes(scanData.remotes, Keywords.tool)
-    task.wait(0.4)
-
+    rWait(0.3, 0.6)
     local afterItems = getTextGuiElements()
-    if isToolReadyForAtms(afterItems) then
-        toolReadyFlag = true
-    end
+    if isToolReadyForAtms(afterItems) then toolReadyFlag = true end
     return true
 end
 
--- لا ينتقل بعد الغسيل إلا إذا خلص الغسيل وانضافت الفلوس لعدّاد الفلوس / المحفظة
 local function doWashStep(scanData)
     if not State.AutoRun or isAtmHackUiOpen() then return false end
-    if not State.AutoWashEnabled and not forceWashNow then
-        return false
-    end
-
+    if not State.AutoWashEnabled and not forceWashNow then return false end
     setAtmFreeze(false)
     local washPart = scanData.washParts[1]
-    if not washPart or not washPart.Parent then
-        log("تنبيه: لم يتم العثور على نقطة غسيل الأموال في البحث التلقائي.")
-        return false
-    end
-
+    if not washPart or not washPart.Parent then log("تنبيه: لم يتم العثور على نقطة غسيل الأموال في البحث التلقائي.") return false end
     local preItems = getTextGuiElements()
     local moneyBefore = getCurrentMoneyBalance(preItems)
     local hadDirtyBefore = hasDirtyMoneyGui(preItems)
-
     log("الانتقال للمغسلة ولن ينتقل حتى تضاف الفلوس لعدّاد الفلوس / المحفظة...")
     tpNearPart(washPart, Vector3.new(0, 3, 3.2))
-
     local root = getRoot()
-    if root then
-        root.Anchored = true
-        root.AssemblyLinearVelocity = Vector3.zero
-    end
-
+    if root then root.Anchored = true root.AssemblyLinearVelocity = Vector3.zero end
     local elapsed = 0
     local washCompletedWithMoney = false
-
     while elapsed < State.MaxWashWaitSeconds do
         if not State.AutoRun or isAtmHackUiOpen() then break end
         interactNear(washPart)
         fireMatchingRemotes(scanData.remotes, Keywords.wash)
-        task.wait(0.65)
+        rWait(0.6, 0.8)
         elapsed += 0.65
-
         local items = getTextGuiElements()
         local moneyNow = getCurrentMoneyBalance(items)
         local moneyAdded = moneyNow > moneyBefore
         local noDirtyNow = not hasDirtyMoneyGui(items)
         local washSuccessMsg = hasWashSuccessGui(items) or hasNoDirtyMoneyWarning(items)
-
         if elapsed >= State.WashStaySeconds and (moneyAdded or (hadDirtyBefore and noDirtyNow and washSuccessMsg)) then
             washCompletedWithMoney = true
             break
         end
     end
-
-    if root then
-        root.Anchored = false
-    end
-
+    if root then root.Anchored = false end
     if washCompletedWithMoney then
         clearTamperedList()
         hackedAtmsCount = 0
@@ -997,49 +839,29 @@ local function doWashStep(scanData)
         log("تم الغسيل وإضافة الفلوس -> مسموح بالانتقال الآن.")
         return true
     end
-
     log("لم تكتمل إضافة الفلوس من الغسيل بعد -> سيبقى ولن ينتقل.")
     return false
 end
 
 local function shouldWashNow(textItems)
-    if forceWashNow then
-        return true
-    end
-    if not State.AutoWashEnabled then
-        return false
-    end
-    if hasDirtyMoneyGui(textItems) then
-        return true
-    end
-    if hackedAtmsCount >= clampWashInterval(State.WashEveryAtms) then
-        return true
-    end
+    if forceWashNow then return true end
+    if not State.AutoWashEnabled then return false end
+    if hasDirtyMoneyGui(textItems) then return true end
+    if hackedAtmsCount >= clampWashInterval(State.WashEveryAtms) then return true end
     return false
 end
 
 local function tryHackAcrossAllAtms(scanData)
     local textItems = getTextGuiElements()
-    if shouldWashNow(textItems) then
-        return true
-    end
-
+    if shouldWashNow(textItems) then return true end
     equipRobberyTool()
     local totalAtms = #scanData.atmParts
-    if totalAtms == 0 then
-        log("تنبيه: لم يتم العثور على أي صرافة في البحث التلقائي.")
-        return false
-    end
-
-    if nextAtmIndex > totalAtms then
-        nextAtmIndex = 1
-    end
-
+    if totalAtms == 0 then log("تنبيه: لم يتم العثور على أي صرافة في البحث التلقائي.") return false end
+    if nextAtmIndex > totalAtms then nextAtmIndex = 1 end
     for step = 0, totalAtms - 1 do
         if not State.AutoRun then return false end
         local idx = ((nextAtmIndex - 1 + step) % totalAtms) + 1
         local atmPart = scanData.atmParts[idx]
-
         if not atmPart or not atmPart.Parent then
             nextAtmIndex = (idx % totalAtms) + 1
         elseif isRecentlyTampered(atmPart) then
@@ -1047,10 +869,8 @@ local function tryHackAcrossAllAtms(scanData)
         else
             log("التوجه للصرافة (" .. idx .. "/" .. totalAtms .. "): " .. atmPart:GetFullName())
             tpNearPart(atmPart, Vector3.new(0, 3, 2.5))
-
             local interacted = interactNear(atmPart)
-            task.wait(1.0)
-
+            rWait(0.8, 1.2)
             local currItems = getTextGuiElements()
             if hasNeedToolWarning(currItems) then
                 toolReadyFlag = false
@@ -1060,52 +880,33 @@ local function tryHackAcrossAllAtms(scanData)
             elseif hasAlreadyToolWarning(currItems) then
                 toolReadyFlag = true
             end
-
             if isAtmTamperedGui(currItems) or isAtmRobbedGui(currItems) then
                 log("تم العبث بهذا الصراف مؤخراً أو مسروق -> ننتقل فوراً لصرافة ثانية.")
                 markAtmTampered(atmPart)
                 nextAtmIndex = (idx % totalAtms) + 1
-                task.wait(0.25)
-
+                rWait(0.2, 0.4)
             elseif isAtmHackUiOpen(currItems) then
                 log("تم فتح واجهة الصرافة! تثبيت الشخصية وحماية الضغط...")
                 setAtmFreeze(true)
                 local startTime = tick()
                 local tamperedDuringHack = false
-
                 while isAtmHackUiOpen() and (tick() - startTime) < 22 do
                     local liveItems = getTextGuiElements()
-                    if hasNeedToolWarning(liveItems) then
-                        toolReadyFlag = false
-                        break
-                    end
-                    if isAtmTamperedGui(liveItems) or isAtmRobbedGui(liveItems) then
-                        markAtmTampered(atmPart)
-                        tamperedDuringHack = true
-                        break
-                    end
-                    task.wait(0.3)
+                    if hasNeedToolWarning(liveItems) then toolReadyFlag = false break end
+                    if isAtmTamperedGui(liveItems) or isAtmRobbedGui(liveItems) then markAtmTampered(atmPart) tamperedDuringHack = true break end
+                    rWait(0.25, 0.35)
                 end
-
                 setAtmFreeze(false)
                 nextAtmIndex = (idx % totalAtms) + 1
-
                 if not tamperedDuringHack then
                     hackedAtmsCount += 1
                     log("تم اختراق الصرافة (" .. tostring(hackedAtmsCount) .. "/" .. tostring(State.WashEveryAtms) .. ").")
                 end
-
-                if shouldWashNow(getTextGuiElements()) then
-                    return true
-                end
-
+                if shouldWashNow(getTextGuiElements()) then return true end
             elseif hasDirtyMoneyGui(currItems) then
                 setAtmFreeze(false)
                 nextAtmIndex = (idx % totalAtms) + 1
-                if State.AutoWashEnabled or forceWashNow then
-                    return true
-                end
-
+                if State.AutoWashEnabled or forceWashNow then return true end
             elseif interacted then
                 log("تم التفاعل ولم تفتح الشاشة -> ننتقل لصرافة ثانية.")
                 nextAtmIndex = (idx % totalAtms) + 1
@@ -1115,10 +916,7 @@ local function tryHackAcrossAllAtms(scanData)
             end
         end
     end
-
-    if shouldWashNow(getTextGuiElements()) then
-        return true
-    end
+    if shouldWashNow(getTextGuiElements()) then return true end
     clearTamperedList()
     return false
 end
@@ -1129,34 +927,31 @@ task.spawn(function()
             pcall(function()
                 local scanData = scanWorldTargets(false)
                 local textItems = getTextGuiElements()
-
                 if shouldWashNow(textItems) then
                     while State.AutoRun and shouldWashNow(getTextGuiElements()) do
                         local washed = doWashStep(scanData)
                         if washed then break end
-                        task.wait(0.8)
+                        rWait(0.7, 0.9)
                     end
                 elseif hasNeedToolWarning(textItems) then
                     toolReadyFlag = false
                     doBuyStep(scanData)
                     tryHackAcrossAllAtms(scanData)
                 else
-                    if not isToolReadyForAtms(textItems) then
-                        doBuyStep(scanData)
-                    end
+                    if not isToolReadyForAtms(textItems) then doBuyStep(scanData) end
                     local needsWash = tryHackAcrossAllAtms(scanData)
                     if needsWash or shouldWashNow(getTextGuiElements()) then
                         while State.AutoRun and shouldWashNow(getTextGuiElements()) do
                             local washed = doWashStep(scanData)
                             if washed then break end
-                            task.wait(0.8)
+                            rWait(0.7, 0.9)
                         end
                     else
-                        task.wait(1)
+                        rWait(0.8, 1.2)
                     end
                 end
             end)
         end
-        task.wait(1)
+        rWait(0.8, 1.2)
     end
 end)
