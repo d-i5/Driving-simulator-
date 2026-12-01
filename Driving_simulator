@@ -118,6 +118,24 @@ function loadMainScript()
         DebugPrint = false,
     }
 
+    local CarConfig = {
+        turboInterval = 0.25,
+        turboMode = "medium",
+        turboPower = 125,
+        tiltAngle = 35,
+        tiltSide = -1,
+        uiScale = 1,
+    }
+    local TurboPresets = { weak = 70, medium = 125, strong = 195 }
+    local autoTurboOn, autoTurboTimer = false, 0
+    local tiltOn = false
+    local liftGyro = nil
+
+    -- [جديد] نظام قفل التحرك أثناء الاختراق
+    local isHacking = false
+    local lastHackSeen = 0
+    local HACK_STICKY_TIME = 1.5
+
     local function rWait(min, max)
         task.wait(math.random(min * 100, max * 100) / 100)
     end
@@ -153,6 +171,75 @@ function loadMainScript()
     player.CharacterAdded:Connect(function()
         task.wait(1)
         if userHidden then toggleNameTag(true) end
+    end)
+
+    local function getCar()
+        local char = player.Character
+        if not char then return nil, nil, nil end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.SeatPart then
+            local seat = hum.SeatPart
+            local model = seat:FindFirstAncestorOfClass("Model")
+            local root = (model and model.PrimaryPart) or seat
+            if root and root:IsA("BasePart") then return model, root, seat end
+        end
+        return nil, nil, nil
+    end
+
+    local function isGrounded(root, model, seat)
+        if not root or root.CFrame.UpVector:Dot(Vector3.new(0, 1, 0)) < 0.78 then return false end
+        if math.abs(root.AssemblyLinearVelocity.Y) > 14 then return false end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ign = {}
+        if player.Character then table.insert(ign, player.Character) end
+        if model then table.insert(ign, model) end
+        if seat then table.insert(ign, seat) end
+        params.FilterDescendantsInstances = ign
+        return workspace:Raycast(root.Position, Vector3.new(0, -5.2, 0), params) ~= nil
+    end
+
+    local function fireTurbo(warn)
+        local m, r, s = getCar()
+        if not r then return end
+        if not isGrounded(r, m, s) then return end
+        local flat = Vector3.new(r.CFrame.LookVector.X, 0, r.CFrame.LookVector.Z)
+        if flat.Magnitude > 0.01 then
+            local u = flat.Unit
+            r.AssemblyLinearVelocity = Vector3.new(u.X * CarConfig.turboPower, math.clamp(r.AssemblyLinearVelocity.Y, -20, 0), u.Z * CarConfig.turboPower)
+        end
+    end
+
+    task.spawn(function()
+        while true do
+            local dt = task.wait()
+            local m, r, s = getCar()
+            
+            if autoTurboOn then
+                if not r then
+                    autoTurboOn = false
+                else
+                    autoTurboTimer += dt
+                    if autoTurboTimer >= CarConfig.turboInterval then
+                        autoTurboTimer %= CarConfig.turboInterval
+                        fireTurbo(false)
+                    end
+                end
+            end
+            
+            if tiltOn and r then
+                if not liftGyro or liftGyro.Parent ~= r then
+                    if liftGyro then liftGyro:Destroy() end
+                    liftGyro = Instance.new("BodyGyro", r)
+                    liftGyro.MaxTorque, liftGyro.P, liftGyro.D = Vector3.new(2e5, 0, 2e5), 6500, 550
+                end
+                local _, yaw = r.CFrame:ToEulerAnglesYXZ()
+                liftGyro.CFrame = CFrame.new(r.Position) * CFrame.Angles(0, yaw, math.rad(CarConfig.tiltAngle * CarConfig.tiltSide))
+            elseif liftGyro then
+                liftGyro:Destroy()
+                liftGyro = nil
+            end
+        end
     end)
 
     local Keywords = {
@@ -386,6 +473,7 @@ function loadMainScript()
     local function markAtmTampered(atmPart) if atmPart then tamperedAtms[atmPart] = tick() + State.TamperCooldownSeconds end end
     local function clearTamperedList() table.clear(tamperedAtms) end
 
+    -- [تعديل] دالة الفريز مع دعم isHacking
     local function setAtmFreeze(freeze)
         local root, hum = getRoot()
         if freeze then
@@ -484,13 +572,27 @@ function loadMainScript()
         end
     end
 
+    -- [تعديل] إضافة تحديث isHacking
     local function handleAtmHackTick()
-        if not State.AutoRun then setAtmFreeze(false) return end
+        if not State.AutoRun then
+            setAtmFreeze(false)
+            isHacking = false
+            return
+        end
         local textItems = getTextGuiElements()
         if hasNeedToolWarning(textItems) then toolReadyFlag = false
         elseif hasToolBoughtGui(textItems) or hasAlreadyToolWarning(textItems) then toolReadyFlag = true end
         local hackUiNow = isAtmHackUiOpen(textItems)
-        if hackUiNow then setAtmFreeze(true) else setAtmFreeze(false) end
+        if hackUiNow then
+            isHacking = true
+            lastHackSeen = tick()
+            setAtmFreeze(true)
+        elseif isHacking and (tick() - lastHackSeen) < HACK_STICKY_TIME then
+            setAtmFreeze(true)
+        else
+            isHacking = false
+            setAtmFreeze(false)
+        end
         local openNow = isDifficultyMenuOpen(textItems)
         if openNow and not lastDiffOpen then clickedExpertOnce = false table.clear(lastClickedTimes)
         elseif not openNow and lastDiffOpen then clickedExpertOnce = false table.clear(lastClickedTimes) end
@@ -512,9 +614,10 @@ function loadMainScript()
         return nil
     end
 
+    -- [تعديل] فحص isHacking
     local function tpNearPart(part, offset)
         if not State.AutoRun or not part or not part:IsA("BasePart") or not part.Parent then return false end
-        if isAtmHackUiOpen() then setAtmFreeze(true) return false end
+        if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
         setAtmFreeze(false)
         local root, hum = getRoot()
         if root then root.Anchored = false end
@@ -641,13 +744,17 @@ function loadMainScript()
         gui.Parent = pg
 
         local main = Instance.new("Frame")
-        main.Size = UDim2.new(0, 236, 0, 144)
+        main.Size = UDim2.new(0, 236, 0, 190)
         main.Position = UDim2.new(0.03, 0, 0.25, 0)
         main.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
         main.BorderSizePixel = 0
         main.Active = true
         main.Draggable = true
         main.Parent = gui
+
+        local mainScale = Instance.new("UIScale")
+        mainScale.Scale = 1
+        mainScale.Parent = main
 
         local corner = Instance.new("UICorner")
         corner.CornerRadius = UDim.new(0, 10)
@@ -664,7 +771,7 @@ function loadMainScript()
         hCorner.Parent = header
 
         local title = Instance.new("TextLabel")
-        title.Size = UDim2.new(1, -66, 1, 0)
+        title.Size = UDim2.new(1, -108, 1, 0)
         title.Position = UDim2.new(0, 10, 0, 0)
         title.BackgroundTransparency = 1
         title.Text = "y3z"
@@ -674,14 +781,27 @@ function loadMainScript()
         title.TextXAlignment = Enum.TextXAlignment.Left
         title.Parent = header
 
+        local gearBtn = Instance.new("TextButton")
+        gearBtn.Size = UDim2.new(0, 22, 0, 20)
+        gearBtn.Position = UDim2.new(1, -110, 0, 6)
+        gearBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        gearBtn.Text = "⚙"
+        gearBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        gearBtn.Font = Enum.Font.GothamBold
+        gearBtn.TextSize = 13
+        gearBtn.Parent = header
+        local gCorner = Instance.new("UICorner")
+        gCorner.CornerRadius = UDim.new(0, 5)
+        gCorner.Parent = gearBtn
+
         local hideUserBtn = Instance.new("TextButton")
-        hideUserBtn.Size = UDim2.new(0, 80, 0, 20)
-        hideUserBtn.Position = UDim2.new(1, -110, 0, 6)
+        hideUserBtn.Size = UDim2.new(0, 60, 0, 20)
+        hideUserBtn.Position = UDim2.new(1, -85, 0, 6)
         hideUserBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
         hideUserBtn.Text = "إخفاء اليوزر"
         hideUserBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
         hideUserBtn.Font = Enum.Font.GothamBold
-        hideUserBtn.TextSize = 10
+        hideUserBtn.TextSize = 9
         hideUserBtn.Parent = header
         local huCorner = Instance.new("UICorner")
         huCorner.CornerRadius = UDim.new(0, 5)
@@ -696,6 +816,85 @@ function loadMainScript()
         closeBtn.Font = Enum.Font.GothamBold
         closeBtn.TextSize = 12
         closeBtn.Parent = header
+
+        local scalePanel = Instance.new("Frame")
+        scalePanel.Size = UDim2.new(0, 148, 0, 76)
+        scalePanel.Position = UDim2.new(1, -158, 0, 34)
+        scalePanel.BackgroundColor3 = Color3.fromRGB(26, 26, 33)
+        scalePanel.BorderSizePixel = 0
+        scalePanel.Visible = false
+        scalePanel.ZIndex = 10
+        scalePanel.Parent = main
+        local scpCorner = Instance.new("UICorner")
+        scpCorner.CornerRadius = UDim.new(0, 8)
+        scpCorner.Parent = scalePanel
+
+        local scaleLbl = Instance.new("TextLabel")
+        scaleLbl.Size = UDim2.new(1, -12, 0, 20)
+        scaleLbl.Position = UDim2.new(0, 6, 0, 4)
+        scaleLbl.BackgroundTransparency = 1
+        scaleLbl.Text = "الحجم: 1.0x"
+        scaleLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        scaleLbl.Font = Enum.Font.GothamBold
+        scaleLbl.TextSize = 11
+        scaleLbl.TextXAlignment = Enum.TextXAlignment.Left
+        scaleLbl.ZIndex = 11
+        scaleLbl.Parent = scalePanel
+
+        local plusBtn = Instance.new("TextButton")
+        plusBtn.Size = UDim2.new(0.45, 0, 0, 20)
+        plusBtn.Position = UDim2.new(0.03, 0, 0, 26)
+        plusBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        plusBtn.Text = "+"
+        plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        plusBtn.Font = Enum.Font.GothamBold
+        plusBtn.TextSize = 14
+        plusBtn.ZIndex = 11
+        plusBtn.Parent = scalePanel
+        local pCorner = Instance.new("UICorner")
+        pCorner.CornerRadius = UDim.new(0, 5)
+        pCorner.Parent = plusBtn
+
+        local minusBtn = Instance.new("TextButton")
+        minusBtn.Size = UDim2.new(0.45, 0, 0, 20)
+        minusBtn.Position = UDim2.new(0.52, 0, 0, 26)
+        minusBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        minusBtn.Text = "-"
+        minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        minusBtn.Font = Enum.Font.GothamBold
+        minusBtn.TextSize = 14
+        minusBtn.ZIndex = 11
+        minusBtn.Parent = scalePanel
+        local mCorner = Instance.new("UICorner")
+        mCorner.CornerRadius = UDim.new(0, 5)
+        mCorner.Parent = minusBtn
+
+        local resetBtn = Instance.new("TextButton")
+        resetBtn.Size = UDim2.new(0.94, 0, 0, 20)
+        resetBtn.Position = UDim2.new(0.03, 0, 0, 50)
+        resetBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        resetBtn.Text = "إعادة ضبط (1.0x)"
+        resetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        resetBtn.Font = Enum.Font.GothamBold
+        resetBtn.TextSize = 10
+        resetBtn.ZIndex = 11
+        resetBtn.Parent = scalePanel
+        local rCorner = Instance.new("UICorner")
+        rCorner.CornerRadius = UDim.new(0, 5)
+        rCorner.Parent = resetBtn
+
+        local function applyScale(s)
+            CarConfig.uiScale = math.clamp(tonumber(s) or 1, 0.5, 2.5)
+            mainScale.Scale = CarConfig.uiScale
+            scaleLbl.Text = string.format("الحجم: %.1fx", CarConfig.uiScale)
+        end
+
+        gearBtn.MouseButton1Click:Connect(function()
+            scalePanel.Visible = not scalePanel.Visible
+        end)
+        plusBtn.MouseButton1Click:Connect(function() applyScale(CarConfig.uiScale + 0.1) end)
+        minusBtn.MouseButton1Click:Connect(function() applyScale(CarConfig.uiScale - 0.1) end)
+        resetBtn.MouseButton1Click:Connect(function() applyScale(1) end)
 
         local toggleBtn = Instance.new("TextButton")
         toggleBtn.Size = UDim2.new(1, -16, 0, 34)
@@ -733,6 +932,32 @@ function loadMainScript()
         local sCorner = Instance.new("UICorner")
         sCorner.CornerRadius = UDim.new(0, 7)
         sCorner.Parent = settingsBtn
+
+        local turboBtn = Instance.new("TextButton")
+        turboBtn.Size = UDim2.new(0, 108, 0, 34)
+        turboBtn.Position = UDim2.new(0, 8, 0, 124)
+        turboBtn.BackgroundColor3 = Color3.fromRGB(100, 50, 150)
+        turboBtn.Font = Enum.Font.GothamBold
+        turboBtn.Text = "واجهة التيربو"
+        turboBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        turboBtn.TextSize = 12
+        turboBtn.Parent = main
+        local tbCorner = Instance.new("UICorner")
+        tbCorner.CornerRadius = UDim.new(0, 7)
+        tbCorner.Parent = turboBtn
+
+        local tiltBtn = Instance.new("TextButton")
+        tiltBtn.Size = UDim2.new(0, 108, 0, 34)
+        tiltBtn.Position = UDim2.new(0, 120, 0, 124)
+        tiltBtn.BackgroundColor3 = Color3.fromRGB(150, 80, 30)
+        tiltBtn.Font = Enum.Font.GothamBold
+        tiltBtn.Text = "واجهة الترفيع"
+        tiltBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        tiltBtn.TextSize = 12
+        tiltBtn.Parent = main
+        local tiCorner = Instance.new("UICorner")
+        tiCorner.CornerRadius = UDim.new(0, 7)
+        tiCorner.Parent = tiltBtn
 
         local settingsPanel = Instance.new("Frame")
         settingsPanel.Size = UDim2.new(0, 236, 0, 126)
@@ -809,6 +1034,274 @@ function loadMainScript()
         refreshToggle()
         refreshWashButtons()
 
+        local TurboWin = Instance.new("Frame")
+        TurboWin.Name = "TurboWin"
+        TurboWin.Size = UDim2.new(0, 248, 0, 220)
+        TurboWin.Position = UDim2.new(0.5, 150, 0.5, -110)
+        TurboWin.BackgroundColor3 = Color3.fromRGB(12, 13, 17)
+        TurboWin.BorderSizePixel = 0
+        TurboWin.Active = true
+        TurboWin.Draggable = true
+        TurboWin.Visible = false
+        TurboWin.Parent = gui
+        local twCorner = Instance.new("UICorner")
+        twCorner.CornerRadius = UDim.new(0, 10)
+        twCorner.Parent = TurboWin
+
+        local twTitle = Instance.new("TextLabel", TurboWin)
+        twTitle.Size = UDim2.new(1, 0, 0, 30)
+        twTitle.BackgroundColor3 = Color3.fromRGB(26, 26, 33)
+        twTitle.Text = "إعدادات التيربو"
+        twTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+        twTitle.Font = Enum.Font.GothamBold
+        twTitle.TextSize = 14
+        twTitle.Parent = TurboWin
+        local twTitleCorner = Instance.new("UICorner")
+        twTitleCorner.CornerRadius = UDim.new(0, 10)
+        twTitleCorner.Parent = twTitle
+
+        local twClose = Instance.new("TextButton", TurboWin)
+        twClose.Size = UDim2.new(0, 24, 0, 20)
+        twClose.Position = UDim2.new(1, -28, 0, 5)
+        twClose.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        twClose.Text = "X"
+        twClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+        twClose.Font = Enum.Font.GothamBold
+        twClose.TextSize = 12
+        twClose.MouseButton1Click:Connect(function()
+            TurboWin.Visible = false
+            autoTurboOn = false
+        end)
+
+        local function makePresetBtn(text, mode, posX)
+            local b = Instance.new("TextButton", TurboWin)
+            b.Size = UDim2.new(0, 70, 0, 26)
+            b.Position = UDim2.new(posX, 0, 0, 45)
+            b.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
+            b.Font = Enum.Font.GothamBold
+            b.Text = text
+            b.TextColor3 = Color3.fromRGB(255, 255, 255)
+            b.TextSize = 12
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, 6)
+            c.Parent = b
+            b.MouseButton1Click:Connect(function()
+                local pwr = TurboPresets[mode]
+                if pwr then CarConfig.turboMode, CarConfig.turboPower = mode, pwr end
+            end)
+        end
+        makePresetBtn("ضعيف", "weak", 0.05)
+        makePresetBtn("متوسط", "medium", 0.35)
+        makePresetBtn("قوي", "strong", 0.65)
+
+        local fireBtn = Instance.new("TextButton", TurboWin)
+        fireBtn.Size = UDim2.new(0, 220, 0, 30)
+        fireBtn.Position = UDim2.new(0, 14, 0, 85)
+        fireBtn.BackgroundColor3 = Color3.fromRGB(38, 110, 175)
+        fireBtn.Text = "تيربو (Turbo)"
+        fireBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        fireBtn.Font = Enum.Font.GothamBold
+        fireBtn.TextSize = 13
+        local fCorner = Instance.new("UICorner")
+        fCorner.CornerRadius = UDim.new(0, 7)
+        fCorner.Parent = fireBtn
+        fireBtn.MouseButton1Click:Connect(function() fireTurbo(true) end)
+
+        local autoBtn = Instance.new("TextButton", TurboWin)
+        autoBtn.Size = UDim2.new(0, 140, 0, 28)
+        autoBtn.Position = UDim2.new(0, 14, 0, 125)
+        autoBtn.BackgroundColor3 = Color3.fromRGB(48, 48, 60)
+        autoBtn.Text = "تيربو تلقائي"
+        autoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        autoBtn.Font = Enum.Font.GothamBold
+        autoBtn.TextSize = 12
+        local abCorner = Instance.new("UICorner")
+        abCorner.CornerRadius = UDim.new(0, 7)
+        abCorner.Parent = autoBtn
+        autoBtn.MouseButton1Click:Connect(function()
+            autoTurboOn = not autoTurboOn
+            autoTurboTimer = 0
+        end)
+
+        local intervalBox = Instance.new("TextBox", TurboWin)
+        intervalBox.Size = UDim2.new(0, 70, 0, 28)
+        intervalBox.Position = UDim2.new(1, -84, 0, 125)
+        intervalBox.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+        intervalBox.Text = tostring(CarConfig.turboInterval)
+        intervalBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+        intervalBox.Font = Enum.Font.GothamBold
+        intervalBox.TextSize = 12
+        intervalBox.ClearTextOnFocus = false
+        local ibCorner = Instance.new("UICorner")
+        ibCorner.CornerRadius = UDim.new(0, 7)
+        ibCorner.Parent = intervalBox
+        intervalBox.FocusLost:Connect(function()
+            local n = tonumber(intervalBox.Text)
+            if n and n > 0 then CarConfig.turboInterval = math.clamp(n, 0.01, 60) end
+            intervalBox.Text = tostring(CarConfig.turboInterval)
+        end)
+
+        local stopBtn = Instance.new("TextButton", TurboWin)
+        stopBtn.Size = UDim2.new(0, 220, 0, 30)
+        stopBtn.Position = UDim2.new(0, 14, 0, 165)
+        stopBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
+        stopBtn.Text = "إيقاف المركبة فوراً"
+        stopBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        stopBtn.Font = Enum.Font.GothamBold
+        stopBtn.TextSize = 12
+        local stCorner = Instance.new("UICorner")
+        stCorner.CornerRadius = UDim.new(0, 7)
+        stCorner.Parent = stopBtn
+        stopBtn.MouseButton1Click:Connect(function()
+            autoTurboOn = false
+            local m, r, s = getCar()
+            if not r then return end
+            if s and s:IsA("VehicleSeat") then s.Throttle, s.Steer, s.ThrottleFloat, s.SteerFloat = 0, 0, 0, 0 end
+            if m then
+                for _, p in ipairs(m:GetDescendants()) do
+                    if p:IsA("BasePart") then p.AssemblyLinearVelocity, p.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
+                end
+            end
+            r.AssemblyLinearVelocity, r.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        end)
+
+        local LiftWin = Instance.new("Frame")
+        LiftWin.Name = "LiftWin"
+        LiftWin.Size = UDim2.new(0, 235, 0, 200)
+        LiftWin.Position = UDim2.new(0.5, -385, 0.5, -100)
+        LiftWin.BackgroundColor3 = Color3.fromRGB(12, 13, 17)
+        LiftWin.BorderSizePixel = 0
+        LiftWin.Active = true
+        LiftWin.Draggable = true
+        LiftWin.Visible = false
+        LiftWin.Parent = gui
+        local lwCorner = Instance.new("UICorner")
+        lwCorner.CornerRadius = UDim.new(0, 10)
+        lwCorner.Parent = LiftWin
+
+        local lwTitle = Instance.new("TextLabel", LiftWin)
+        lwTitle.Size = UDim2.new(1, 0, 0, 30)
+        lwTitle.BackgroundColor3 = Color3.fromRGB(26, 26, 33)
+        lwTitle.Text = "إعدادات الترفيع"
+        lwTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+        lwTitle.Font = Enum.Font.GothamBold
+        lwTitle.TextSize = 14
+        lwTitle.Parent = LiftWin
+        local lwTitleCorner = Instance.new("UICorner")
+        lwTitleCorner.CornerRadius = UDim.new(0, 10)
+        lwTitleCorner.Parent = lwTitle
+
+        local lwClose = Instance.new("TextButton", LiftWin)
+        lwClose.Size = UDim2.new(0, 24, 0, 20)
+        lwClose.Position = UDim2.new(1, -28, 0, 5)
+        lwClose.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        lwClose.Text = "X"
+        lwClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+        lwClose.Font = Enum.Font.GothamBold
+        lwClose.TextSize = 12
+        lwClose.MouseButton1Click:Connect(function()
+            LiftWin.Visible = false
+            tiltOn = false
+            autoTurboOn = false
+            if liftGyro then liftGyro:Destroy() liftGyro = nil end
+        end)
+
+        local angleLbl = Instance.new("TextLabel", LiftWin)
+        angleLbl.Size = UDim2.new(1, -20, 0, 20)
+        angleLbl.Position = UDim2.new(0, 10, 0, 40)
+        angleLbl.BackgroundTransparency = 1
+        angleLbl.Text = "زاوية الترفيع: " .. CarConfig.tiltAngle
+        angleLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        angleLbl.Font = Enum.Font.GothamBold
+        angleLbl.TextSize = 12
+        angleLbl.TextXAlignment = Enum.TextXAlignment.Right
+
+        local sliderBg = Instance.new("Frame", LiftWin)
+        sliderBg.Size = UDim2.new(0.9, 0, 0, 10)
+        sliderBg.Position = UDim2.new(0.05, 0, 0, 70)
+        sliderBg.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        local sbCorner = Instance.new("UICorner")
+        sbCorner.CornerRadius = UDim.new(1, 0)
+        sbCorner.Parent = sliderBg
+
+        local sliderFill = Instance.new("Frame", sliderBg)
+        sliderFill.Size = UDim2.new((CarConfig.tiltAngle - 5) / 40, 0, 1, 0)
+        sliderFill.BackgroundColor3 = Color3.fromRGB(200, 100, 50)
+        local sfCorner = Instance.new("UICorner")
+        sfCorner.CornerRadius = UDim.new(1, 0)
+        sfCorner.Parent = sliderFill
+
+        local isDragging = false
+        sliderBg.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                isDragging = true
+                local x = math.clamp((input.Position.X - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
+                CarConfig.tiltAngle = math.floor(5 + x * 40 + 0.5)
+                sliderFill.Size = UDim2.new(x, 0, 1, 0)
+                angleLbl.Text = "زاوية الترفيع: " .. CarConfig.tiltAngle
+            end
+        end)
+        UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                isDragging = false
+            end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if isDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local x = math.clamp((input.Position.X - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
+                CarConfig.tiltAngle = math.floor(5 + x * 40 + 0.5)
+                sliderFill.Size = UDim2.new(x, 0, 1, 0)
+                angleLbl.Text = "زاوية الترفيع: " .. CarConfig.tiltAngle
+            end
+        end)
+
+        local leftBtn = Instance.new("TextButton", LiftWin)
+        leftBtn.Size = UDim2.new(0.43, 0, 0, 30)
+        leftBtn.Position = UDim2.new(0.05, 0, 0, 100)
+        leftBtn.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
+        leftBtn.Text = "يسار"
+        leftBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        leftBtn.Font = Enum.Font.GothamBold
+        leftBtn.TextSize = 12
+        local lbCorner = Instance.new("UICorner")
+        lbCorner.CornerRadius = UDim.new(0, 7)
+        lbCorner.Parent = leftBtn
+        leftBtn.MouseButton1Click:Connect(function() CarConfig.tiltSide = -1 end)
+
+        local rightBtn = Instance.new("TextButton", LiftWin)
+        rightBtn.Size = UDim2.new(0.43, 0, 0, 30)
+        rightBtn.Position = UDim2.new(0.52, 0, 0, 100)
+        rightBtn.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
+        rightBtn.Text = "يمين"
+        rightBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        rightBtn.Font = Enum.Font.GothamBold
+        rightBtn.TextSize = 12
+        local rbCorner = Instance.new("UICorner")
+        rbCorner.CornerRadius = UDim.new(0, 7)
+        rbCorner.Parent = rightBtn
+        rightBtn.MouseButton1Click:Connect(function() CarConfig.tiltSide = 1 end)
+
+        local toggleTiltBtn = Instance.new("TextButton", LiftWin)
+        toggleTiltBtn.Size = UDim2.new(0.9, 0, 0, 32)
+        toggleTiltBtn.Position = UDim2.new(0.05, 0, 0, 145)
+        toggleTiltBtn.BackgroundColor3 = Color3.fromRGB(200, 100, 50)
+        toggleTiltBtn.Text = "تفعيل / إيقاف الترفيع"
+        toggleTiltBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        toggleTiltBtn.Font = Enum.Font.GothamBold
+        toggleTiltBtn.TextSize = 13
+        local ttCorner = Instance.new("UICorner")
+        ttCorner.CornerRadius = UDim.new(0, 7)
+        ttCorner.Parent = toggleTiltBtn
+        toggleTiltBtn.MouseButton1Click:Connect(function()
+            local m, r, s = getCar()
+            if not r then return end
+            tiltOn = not tiltOn
+            if not tiltOn and liftGyro then liftGyro:Destroy() liftGyro = nil end
+        end)
+
+        turboBtn.MouseButton1Click:Connect(function() TurboWin.Visible = not TurboWin.Visible end)
+        tiltBtn.MouseButton1Click:Connect(function() LiftWin.Visible = not LiftWin.Visible end)
+
         hideUserBtn.MouseButton1Click:Connect(function()
             userHidden = not userHidden
             pcall(function()
@@ -873,8 +1366,9 @@ function loadMainScript()
         end
     end)
 
+    -- [تعديل] فحص isHacking قبل الشراء
     local function doBuyStep(scanData)
-        if not State.AutoRun or isAtmHackUiOpen() then return false end
+        if not State.AutoRun or isAtmHackUiOpen() or isHacking then return false end
         local textItems = getTextGuiElements()
         if isToolReadyForAtms(textItems) then log("أداة الاختراق جاهزة -> الانتقال مباشرة للصرافات.") return true end
         local shopPart = scanData.shopParts[1]
@@ -894,9 +1388,9 @@ function loadMainScript()
         return true
     end
 
-    -- [تعديل]: إضافة فحص رسالة عدم وجود أموال غير مغسولة
+    -- [تعديل] فحص isHacking قبل الغسيل
     local function doWashStep(scanData)
-        if not State.AutoRun or isAtmHackUiOpen() then return false end
+        if not State.AutoRun or isAtmHackUiOpen() or isHacking then return false end
         if not State.AutoWashEnabled and not forceWashNow then return false end
         setAtmFreeze(false)
         local washPart = scanData.washParts[1]
@@ -920,7 +1414,6 @@ function loadMainScript()
             
             local items = getTextGuiElements()
             
-            -- [الجديد]: إذا ظهرت رسالة "لا تحمل أموالاً غير مغسولة" نلغي الغسيل فوراً
             if hasNoDirtyMoneyWarning(items) then
                 log("رسالة: لا تمتلك أموال غير مغسولة -> العودة للسرقة فوراً.")
                 clearTamperedList()
@@ -961,7 +1454,9 @@ function loadMainScript()
         return false
     end
 
+    -- [تعديل] فحص isHacking في بداية tryHackAcrossAllAtms
     local function tryHackAcrossAllAtms(scanData)
+        if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
         local textItems = getTextGuiElements()
         if shouldWashNow(textItems) then return true end
         equipRobberyTool()
@@ -970,6 +1465,7 @@ function loadMainScript()
         if nextAtmIndex > totalAtms then nextAtmIndex = 1 end
         for step = 0, totalAtms - 1 do
             if not State.AutoRun then return false end
+            if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
             local idx = ((nextAtmIndex - 1 + step) % totalAtms) + 1
             local atmPart = scanData.atmParts[idx]
             if not atmPart or not atmPart.Parent then
@@ -1000,12 +1496,15 @@ function loadMainScript()
                 elseif isAtmHackUiOpen(currItems) then
                     log("تم فتح واجهة الصرافة! جاري الاختراق...")
                     setAtmFreeze(true)
+                    isHacking = true
+                    lastHackSeen = tick()
                     local startTime = tick()
                     local tamperedDuringHack = false
                     while isAtmHackUiOpen() and (tick() - startTime) < 22 do
                         local liveItems = getTextGuiElements()
                         if hasNeedToolWarning(liveItems) then toolReadyFlag = false break end
                         if isAtmTamperedGui(liveItems) or isAtmRobbedGui(liveItems) then markAtmTampered(atmPart) tamperedDuringHack = true break end
+                        lastHackSeen = tick()
                         rWait(0.25, 0.35)
                     end
                     setAtmFreeze(false)
@@ -1033,10 +1532,15 @@ function loadMainScript()
         return false
     end
 
+    -- [تعديل] فحص isHacking في بداية الحلقة الرئيسية
     task.spawn(function()
         while true do
             if State.AutoRun then
                 pcall(function()
+                    if isAtmHackUiOpen() or isHacking then
+                        setAtmFreeze(true)
+                        return
+                    end
                     local scanData = scanWorldTargets(false)
                     local textItems = getTextGuiElements()
                     
@@ -1044,7 +1548,6 @@ function loadMainScript()
                         while State.AutoRun and shouldWashNow(getTextGuiElements()) do
                             local washed = doWashStep(scanData)
                             if washed then break end
-                            -- إذا رجع false بسبب "لا تحمل أموال غير مغسولة" سيكسر الحلقة ويكمل للسرقة
                             if not hasDirtyMoneyGui(getTextGuiElements()) then break end 
                             rWait(0.7, 0.9)
                         end
@@ -1073,5 +1576,4 @@ function loadMainScript()
     end)
 end
 
--- تشغيل نظام المفتاح
 showKeySystem()
