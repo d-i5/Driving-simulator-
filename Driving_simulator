@@ -131,8 +131,9 @@ function loadMainScript()
     local tiltOn = false
     local liftGyro = nil
 
-    -- [جديد] نظام قفل التحرك أثناء الاختراق
+    -- [نظام قفل التحرك]
     local isHacking = false
+    local isWashing = false -- [جديد] قفل مخصص لعملية الغسيل
     local lastHackSeen = 0
     local HACK_STICKY_TIME = 1.5
 
@@ -473,7 +474,6 @@ function loadMainScript()
     local function markAtmTampered(atmPart) if atmPart then tamperedAtms[atmPart] = tick() + State.TamperCooldownSeconds end end
     local function clearTamperedList() table.clear(tamperedAtms) end
 
-    -- [تعديل] دالة الفريز مع دعم isHacking
     local function setAtmFreeze(freeze)
         local root, hum = getRoot()
         if freeze then
@@ -572,7 +572,6 @@ function loadMainScript()
         end
     end
 
-    -- [تعديل] إضافة تحديث isHacking
     local function handleAtmHackTick()
         if not State.AutoRun then
             setAtmFreeze(false)
@@ -614,10 +613,10 @@ function loadMainScript()
         return nil
     end
 
-    -- [تعديل] فحص isHacking
+    -- [تعديل] منع الانتقال إذا كان يغسل
     local function tpNearPart(part, offset)
         if not State.AutoRun or not part or not part:IsA("BasePart") or not part.Parent then return false end
-        if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
+        if isAtmHackUiOpen() or isHacking or isWashing then setAtmFreeze(true) return false end
         setAtmFreeze(false)
         local root, hum = getRoot()
         if root then root.Anchored = false end
@@ -1366,9 +1365,8 @@ function loadMainScript()
         end
     end)
 
-    -- [تعديل] فحص isHacking قبل الشراء
     local function doBuyStep(scanData)
-        if not State.AutoRun or isAtmHackUiOpen() or isHacking then return false end
+        if not State.AutoRun or isAtmHackUiOpen() or isHacking or isWashing then return false end
         local textItems = getTextGuiElements()
         if isToolReadyForAtms(textItems) then log("أداة الاختراق جاهزة -> الانتقال مباشرة للصرافات.") return true end
         local shopPart = scanData.shopParts[1]
@@ -1388,9 +1386,8 @@ function loadMainScript()
         return true
     end
 
-    -- [تعديل] فحص isHacking قبل الغسيل
     local function doWashStep(scanData)
-        if not State.AutoRun or isAtmHackUiOpen() or isHacking then return false end
+        if not State.AutoRun or isAtmHackUiOpen() or isHacking or isWashing then return false end
         if not State.AutoWashEnabled and not forceWashNow then return false end
         setAtmFreeze(false)
         local washPart = scanData.washParts[1]
@@ -1400,13 +1397,21 @@ function loadMainScript()
         local hadDirtyBefore = hasDirtyMoneyGui(preItems)
         log("الانتقال للمغسلة...")
         tpNearPart(washPart, Vector3.new(0, 3, 3.2))
+        
+        -- [تعديل] تفعيل قفل الغسيل وتثبيت الشخصية
+        isWashing = true
         local root = getRoot()
         if root then root.Anchored = true root.AssemblyLinearVelocity = Vector3.zero end
+        
         local elapsed = 0
         local washCompletedWithMoney = false
 
         while elapsed < State.MaxWashWaitSeconds do
             if not State.AutoRun or isAtmHackUiOpen() then break end
+            
+            -- التثبيت المستمر
+            if root then root.Anchored = true end
+            
             interactNear(washPart)
             fireMatchingRemotes(scanData.remotes, Keywords.wash)
             rWait(0.6, 0.8)
@@ -1419,8 +1424,7 @@ function loadMainScript()
                 clearTamperedList()
                 hackedAtmsCount = 0
                 forceWashNow = false
-                if root then root.Anchored = false end
-                return false
+                break -- نكسر الحلقة للخروج وتنظيف الحالة
             end
 
             local moneyNow = getCurrentMoneyBalance(items)
@@ -1428,21 +1432,25 @@ function loadMainScript()
             local noDirtyNow = not hasDirtyMoneyGui(items)
             local washSuccessMsg = hasWashSuccessGui(items)
             
+            -- [تعديل] إذا تم إضافة الفلوس، نكسر الحلقة فوراً
             if elapsed >= State.WashStaySeconds and (moneyAdded or (hadDirtyBefore and noDirtyNow and washSuccessMsg)) then
                 washCompletedWithMoney = true
                 break
             end
         end
         
+        -- [تعديل] فك التثبيت وإلغاء قفل الغسيل عند الانتهاء (نجاح أو فشل)
         if root then root.Anchored = false end
+        isWashing = false
+        
         if washCompletedWithMoney then
             clearTamperedList()
             hackedAtmsCount = 0
             forceWashNow = false
-            log("تم الغسيل بنجاح -> مسموح بالانتقال.")
+            log("تم الغسيل بنجاح والفلوس انضافت -> جاهز للانتقال.")
             return true
         end
-        log("لم تكتمل إضافة الفلوس من الغسيل بعد -> سيبقى ولن ينتقل.")
+        log("لم تكتمل إضافة الفلوس -> إلغاء التثبيت.")
         return false
     end
 
@@ -1454,9 +1462,8 @@ function loadMainScript()
         return false
     end
 
-    -- [تعديل] فحص isHacking في بداية tryHackAcrossAllAtms
     local function tryHackAcrossAllAtms(scanData)
-        if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
+        if isAtmHackUiOpen() or isHacking or isWashing then setAtmFreeze(true) return false end
         local textItems = getTextGuiElements()
         if shouldWashNow(textItems) then return true end
         equipRobberyTool()
@@ -1465,7 +1472,7 @@ function loadMainScript()
         if nextAtmIndex > totalAtms then nextAtmIndex = 1 end
         for step = 0, totalAtms - 1 do
             if not State.AutoRun then return false end
-            if isAtmHackUiOpen() or isHacking then setAtmFreeze(true) return false end
+            if isAtmHackUiOpen() or isHacking or isWashing then setAtmFreeze(true) return false end
             local idx = ((nextAtmIndex - 1 + step) % totalAtms) + 1
             local atmPart = scanData.atmParts[idx]
             if not atmPart or not atmPart.Parent then
@@ -1532,12 +1539,12 @@ function loadMainScript()
         return false
     end
 
-    -- [تعديل] فحص isHacking في بداية الحلقة الرئيسية
     task.spawn(function()
         while true do
             if State.AutoRun then
                 pcall(function()
-                    if isAtmHackUiOpen() or isHacking then
+                    -- [تعديل] منع أي تدخل أثناء الغسيل أو الاختراق
+                    if isAtmHackUiOpen() or isHacking or isWashing then
                         setAtmFreeze(true)
                         return
                     end
